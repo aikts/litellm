@@ -5928,6 +5928,11 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+def _absolute_config_path(path: str) -> str:
+    """Keep parent segments for filesystem traversal through symlinks."""
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
@@ -5935,7 +5940,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.config: Mapping[str, object] = MappingProxyType({})
-        self._startup_file_config: tuple[str, dict[str, object]] | None = None
+        self._startup_file_config: tuple[str, Mapping[str, object]] | None = None
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: dict[str, object] | None = None
         self._last_websearch_interception_config: dict[str, object] | None = None
@@ -6035,9 +6040,9 @@ class ProxyConfig:
         file_path: Final = config_file_path or user_config_file_path
         if config_file_path is not None:
             user_config_file_path = config_file_path
-        snapshot = self._startup_file_config
-        if snapshot is not None and file_path is not None and os.path.abspath(file_path) == snapshot[0]:
-            return copy.deepcopy(snapshot[1])
+        snapshot: Final = self._startup_file_config
+        if snapshot is not None and file_path is not None and _absolute_config_path(file_path) == snapshot[0]:
+            return copy.deepcopy(dict(snapshot[1]))
 
         # Load existing config
         ## Yaml
@@ -6838,8 +6843,8 @@ class ProxyConfig:
             and os.environ.get("LITELLM_IMMUTABLE_FILE_CONFIG", "").lower() == "true"
             and os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None
         ):
-            startup_config = await self._get_config_from_file(config_file_path)
-            self._startup_file_config = (os.path.abspath(config_file_path), startup_config)
+            startup_config: Final = await self._get_config_from_file(config_file_path)
+            self._startup_file_config = (_absolute_config_path(config_file_path), startup_config)
 
         config: Final[dict] = await self.get_config(config_file_path=config_file_path)
 
@@ -7936,11 +7941,17 @@ class ProxyConfig:
             for model in model_list:
                 model_id = model.get("model_info", {}).get("id", None)
                 if model_id is None:
-                    params: dict[str, object] = dict(model["litellm_params"])
-                    for key, value in params.items():
-                        if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key):
-                            params[key] = get_secret(value)
-                    model_id = deployment_id(model_group=model["model_name"], litellm_params=params)
+                    model_id = deployment_id(
+                        model_group=model["model_name"],
+                        litellm_params={
+                            key: get_secret(value)
+                            if isinstance(value, str)
+                            and value.startswith("os.environ/")
+                            and not holds_secret_pointer(key)
+                            else value
+                            for key, value in model["litellm_params"].items()
+                        },
+                    )
                 else:
                     model_id = str(model_id)
                 combined_id_list.append(model_id)  # ADD CONFIG MODEL TO COMBINED LIST
