@@ -952,6 +952,140 @@ async def test_ProxyConfig__get_config_from_file_loads_yaml(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("immutable", [True, False])
+async def test_worker_file_config_lifetime(tmp_path, monkeypatch, immutable):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_IMMUTABLE_FILE_CONFIG", str(immutable))
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", None)
+    root = tmp_path / "config.yaml"
+    included = tmp_path / "included.yaml"
+    root.write_text("model_list: []\ninclude: [included.yaml]\n")
+    included.write_text("test_section: {values: [original]}\n")
+    parse = MagicMock(wraps=proxy_server.yaml.safe_load)
+    monkeypatch.setattr(proxy_server.yaml, "safe_load", parse)
+
+    worker = ProxyConfig()
+    await worker.load_config(router=None, config_file_path=str(root))
+    included.write_text("test_section: {values: [replacement]}\n")
+    for _ in range(3):
+        config = await worker.get_config()
+        assert config["test_section"] == {"values": ["original" if immutable else "replacement"]}
+        config["test_section"]["values"].clear()
+
+    files = [Path(call.args[0].name) for call in parse.call_args_list if hasattr(call.args[0], "name")]
+    assert files.count(root) == files.count(included) == (1 if immutable else 4)
+
+    replacement = ProxyConfig()
+    await replacement.load_config(router=None, config_file_path=str(root))
+    assert (await replacement.get_config())["test_section"] == {"values": ["replacement"]}
+
+
+@pytest.mark.asyncio
+async def test_immutable_config_keeps_explicit_paths_with_parent_segments(tmp_path, monkeypatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_IMMUTABLE_FILE_CONFIG", "true")
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    root = tmp_path / "config.yaml"
+    nested = tmp_path / "other" / "nested"
+    nested.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(nested, target_is_directory=True)
+    root.write_text("model_list: []\nmarker: startup\n")
+    (nested.parent / root.name).write_text("model_list: []\nmarker: alternate\n")
+
+    worker = ProxyConfig()
+    await worker.load_config(router=None, config_file_path=str(root))
+    alternate = tmp_path / "link" / ".." / root.name
+    assert (await worker.get_config(config_file_path=str(alternate)))["marker"] == "alternate"
+    with pytest.raises(Exception, match="Config file not found"):
+        await worker.get_config(config_file_path=str(tmp_path / "missing" / ".." / root.name))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("immutable", [True, False])
+async def test_file_reads_during_model_reconciliation(tmp_path, monkeypatch, immutable):
+    import builtins
+    import io
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_IMMUTABLE_FILE_CONFIG", str(immutable))
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    root = tmp_path / "config.yaml"
+    included = tmp_path / "models.yaml"
+    root.write_text("include: [models.yaml]\n")
+    included.write_text(
+        "model_list:\n  - model_name: fixture\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+        "    model_info: {id: yaml-deployment}\n"
+    )
+    worker = ProxyConfig()
+    router, _, _ = await worker.load_config(router=None, config_file_path=str(root))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", worker)
+    prisma = MagicMock()
+    prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
+    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "_init_non_llm_objects_in_db", AsyncMock())
+
+    open_spies = [MagicMock(wraps=module.open) for module in (builtins, io, os)]
+    for module, spy in zip((builtins, io, os), open_spies):
+        monkeypatch.setattr(module, "open", spy)
+    parse = MagicMock(wraps=proxy_server.yaml.safe_load)
+    monkeypatch.setattr(proxy_server.yaml, "safe_load", parse)
+    for _ in range(3):
+        outcome = await worker.add_deployment(prisma_client=prisma, proxy_logging_obj=MagicMock())
+        assert outcome.still_desired == {"yaml-deployment"}
+        opened = [call.args[0] for spy in open_spies for call in spy.call_args_list if call.args]
+        parsed = [call.args[0].name for call in parse.call_args_list if hasattr(call.args[0], "name")]
+        for path in (root, included):
+            assert sum(str(name) == str(path) for name in opened) == (0 if immutable else 3)
+            assert parsed.count(str(path)) == (0 if immutable else 3)
+        for spy in (*open_spies, parse):
+            spy.reset_mock()
+
+
+@pytest.mark.asyncio
+async def test_immutable_file_config_refreshes_db_settings(tmp_path, monkeypatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_IMMUTABLE_FILE_CONFIG", "true")
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    root = tmp_path / "config.yaml"
+    root.write_text("model_list: []\nrouter_settings: {num_retries: 1}\n")
+    worker = ProxyConfig()
+    await worker.load_config(router=None, config_file_path=str(root))
+    root.unlink()
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    row = {"fallbacks": []}
+
+    async def get_param(_, name):
+        return SimpleNamespace(param_name=name, param_value=row.copy()) if name == "router_settings" else None
+
+    monkeypatch.setattr(proxy_server, "get_config_param", get_param)
+    assert (await worker.get_config())["router_settings"] == {"num_retries": 1, "fallbacks": []}
+    row.clear()
+    assert (await worker.get_config())["router_settings"] == {"num_retries": 1}
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig__get_config_from_file_missing_path_raises():
     pc = ProxyConfig()
     with pytest.raises(Exception, match="Config file not found"):

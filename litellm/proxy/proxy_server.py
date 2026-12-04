@@ -5928,6 +5928,11 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+def _absolute_config_path(path: str) -> str:
+    """Keep parent segments for filesystem traversal through symlinks."""
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
@@ -5935,6 +5940,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.config: Mapping[str, object] = MappingProxyType({})
+        self._startup_file_config: tuple[str, Mapping[str, object]] | None = None
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: dict[str, object] | None = None
         self._last_websearch_interception_config: dict[str, object] | None = None
@@ -6021,7 +6027,7 @@ class ProxyConfig:
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
-    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict:
+    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict[str, object]:
         """
         Given a config file path, load the config from the file.
         Args:
@@ -6034,6 +6040,10 @@ class ProxyConfig:
         file_path: Final = config_file_path or user_config_file_path
         if config_file_path is not None:
             user_config_file_path = config_file_path
+        snapshot: Final = self._startup_file_config
+        if snapshot is not None and file_path is not None and _absolute_config_path(file_path) == snapshot[0]:
+            return copy.deepcopy(dict(snapshot[1]))
+
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
@@ -6063,7 +6073,7 @@ class ProxyConfig:
             config=self._load_yaml_file(config_file_path), config_file_path=os.path.abspath(config_file_path)
         )
 
-    async def _process_includes(self, config: dict, config_file_path: str) -> dict:
+    async def _process_includes(self, config: dict, config_file_path: str) -> dict[str, object]:
         """
         Process includes by appending their contents to the main config
 
@@ -6622,10 +6632,6 @@ class ProxyConfig:
 
         config = self._config_with_resolved_settings(config)
 
-        ## PRINT YAML FOR CONFIRMING IT WORKS
-        printed_yaml: Final = copy.deepcopy(config)
-        printed_yaml.pop("environment_variables", None)
-
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
         config = self._check_for_os_environ_vars(config=config)
@@ -6830,6 +6836,15 @@ class ProxyConfig:
             proxy_batch_polling_interval, \
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
+
+        if (
+            self._startup_file_config is None
+            and config_file_path
+            and os.environ.get("LITELLM_IMMUTABLE_FILE_CONFIG", "").lower() == "true"
+            and os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None
+        ):
+            startup_config: Final = await self._get_config_from_file(config_file_path)
+            self._startup_file_config = (_absolute_config_path(config_file_path), startup_config)
 
         config: Final[dict] = await self.get_config(config_file_path=config_file_path)
 
@@ -7924,18 +7939,18 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-
-                ## check if they have model-id's ##
                 model_id = model.get("model_info", {}).get("id", None)
                 if model_id is None:
-                    ## else - generate stable id's ##
                     model_id = deployment_id(
                         model_group=model["model_name"],
-                        litellm_params=model["litellm_params"],
+                        litellm_params={
+                            key: get_secret(value)
+                            if isinstance(value, str)
+                            and value.startswith("os.environ/")
+                            and not holds_secret_pointer(key)
+                            else value
+                            for key, value in model["litellm_params"].items()
+                        },
                     )
                 else:
                     model_id = str(model_id)
