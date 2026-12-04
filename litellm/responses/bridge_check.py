@@ -266,6 +266,11 @@ def responses_api_bridge_check(
         or resolved_api_base == ""
         or _is_openai_backed_api_base(resolved_api_base)
     )
+    deployment_requires_responses_for_function_tools: Final = (
+        custom_llm_provider == "openai"
+        and deployment_model_info is not None
+        and deployment_model_info.get("chat_function_tools_require_responses") is True
+    )
     chat_rejects_function_tools: Final = (
         has_function_tool
         and reasoning_active
@@ -274,7 +279,11 @@ def responses_api_bridge_check(
             if on_foundry_openai_endpoint
             else (
                 OpenAIGPT5Config.is_model_gpt_5_4_plus_model(gpt_series_name)
-                and (reasoning_effort is not None or on_constraint_enforcing_endpoint)
+                and (
+                    reasoning_effort is not None
+                    or on_constraint_enforcing_endpoint
+                    or deployment_requires_responses_for_function_tools
+                )
             )
         )
     )

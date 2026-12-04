@@ -1826,6 +1826,26 @@ def test_responses_api_bridge_check_custom_api_base_with_unset_effort_stays_chat
     assert model_info.get("mode") != "responses"
 
 
+@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6.1-sol"])
+@pytest.mark.parametrize(
+    ("opts_in", "has_function_tools", "routes_to_responses"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_custom_openai_deployment_can_route_function_tools_to_responses(
+    model: str, opts_in: bool, has_function_tools: bool, routes_to_responses: bool
+) -> None:
+    tools: Final = [{"type": "function", "function": {"name": "lookup"}}] if has_function_tools else None
+    model_info, _ = litellm_main.responses_api_bridge_check(
+        model=model,
+        custom_llm_provider="openai",
+        tools=tools,
+        api_base="https://compatible.example/v1",
+        deployment_model_info={"mode": "chat", "chat_function_tools_require_responses": opts_in},
+    )
+
+    assert (model_info.get("mode") == "responses") is routes_to_responses
+
+
 def test_responses_api_bridge_check_custom_api_base_via_global_with_unset_effort_stays_chat(monkeypatch):
     """
     A custom base set through the litellm.api_base global (not the call arg) is resolved the
